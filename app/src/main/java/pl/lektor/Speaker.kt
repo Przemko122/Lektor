@@ -1,6 +1,9 @@
 package pl.lektor
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -34,6 +37,15 @@ object Speaker {
     var pitch = 1f
         private set
 
+    /** Id tekstu z biblioteki, do którego zapisujemy miejsce czytania. */
+    var docId: Long? = null
+
+    private val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private var focusReq: AudioFocusRequest? = null
+
     private var voiceName: String? = null
     private var gen = 0
     private var queuedUntil = 0
@@ -44,7 +56,9 @@ object Speaker {
     fun removeListener(l: () -> Unit) { listeners.remove(l) }
 
     private fun changed() {
-        app?.getSharedPreferences("lektor", Context.MODE_PRIVATE)?.edit()?.putInt("idx", idx)?.apply()
+        val a = app
+        val d = docId
+        if (a != null && d != null) Library.saveIdx(a, d, idx)
         listeners.toList().forEach { it() }
     }
 
@@ -68,6 +82,7 @@ object Speaker {
                 ready = status == TextToSpeech.SUCCESS
                 if (ready) {
                     t.setOnUtteranceProgressListener(progress)
+                    t.setAudioAttributes(attrs)
                     applyVoice()
                 }
                 val cbs = readyCallbacks.toList()
@@ -140,6 +155,7 @@ object Speaker {
         if (!ready || parts.isEmpty()) return
         if (idx >= parts.size) idx = 0
         state = State.PLAYING
+        requestFocus()
         ReaderService.start(ctx)
         speakFrom(idx)
     }
@@ -156,14 +172,58 @@ object Speaker {
 
     fun stop() {
         stopInternal()
+        abandonFocus()
         idx = 0
         state = State.IDLE
         changed()
     }
 
+    /** Zatrzymuje czytanie, ale zostawia miejsce (np. przy przełączaniu tekstów). */
+    fun halt() {
+        stopInternal()
+        abandonFocus()
+        state = State.IDLE
+        changed()
+    }
+
+    /** Przewija o mniej więcej tyle sekund (syntezator nie zna czasu, więc liczymy po długości zdań). */
+    fun skipSeconds(sec: Int) {
+        if (parts.isEmpty()) return
+        val cps = 14f * rate
+        var budget = Math.abs(sec) * cps
+        var i = idx
+        if (sec > 0) {
+            while (i < parts.size - 1 && budget > 0) { budget -= parts[i].text.length; i++ }
+        } else {
+            while (i > 0 && budget > 0) { i--; budget -= parts[i].text.length }
+        }
+        setIndex(i)
+    }
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        main.post {
+            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) pause()
+        }
+    }
+
+    private fun requestFocus() {
+        val am = app?.getSystemService(AudioManager::class.java) ?: return
+        val r = focusReq ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build().also { focusReq = it }
+        am.requestAudioFocus(r)
+    }
+
+    private fun abandonFocus() {
+        val r = focusReq ?: return
+        app?.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(r)
+    }
+
     fun next() = setIndex(idx + 1)
     fun prev() = setIndex(idx - 1)
 
+    /** Krótka próbka głosu w ustawieniach. */
     fun sample(s: String) {
         val t = tts ?: return
         if (!ready) return
@@ -225,6 +285,7 @@ object Speaker {
                     gen++
                     state = State.IDLE
                     idx = 0
+                    abandonFocus()
                     app?.let { ReaderService.stop(it) }
                     changed()
                 }
@@ -237,6 +298,7 @@ object Speaker {
         override fun onError(utteranceId: String?, errorCode: Int) { onDone(utteranceId) }
     }
 
+    /** Dzieli tekst na zdania (długie zdania tnie po przecinkach). */
     fun split(t: String): List<Part> {
         val out = ArrayList<Part>()
         val re = Regex("[^.!?…\\n]+(?:[.!?…]+[\"'”»)]*)?")
