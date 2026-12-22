@@ -2,10 +2,12 @@ package pl.lektor
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
@@ -22,6 +24,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -47,6 +50,7 @@ class MainActivity : Activity() {
     private var engines: List<TextToSpeech.EngineInfo> = emptyList()
     private var voices: List<Voice> = emptyList()
     private var lastShownIdx = -1
+    private var docId: Long? = null
     private val listener: () -> Unit = { refresh() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,12 +69,20 @@ class MainActivity : Activity() {
         rateLabel = findViewById(R.id.rateLabel)
         pitchLabel = findViewById(R.id.pitchLabel)
 
+        migrateOldText()
         if (Speaker.text.isEmpty()) {
-            val saved = prefs.getString("text", "") ?: ""
-            setEditText(saved)
-            Speaker.setText(saved)
-            Speaker.setIndex(prefs.getInt("idx", 0))
+            val id = prefs.getLong("currentDoc", -1L)
+            if (id > 0 && Library.exists(this, id)) {
+                val i = Library.idx(this, id)
+                val t = Library.text(this, id)
+                docId = id
+                Speaker.docId = id
+                setEditText(t)
+                Speaker.setText(t)
+                Speaker.setIndex(i)
+            }
         } else {
+            docId = Speaker.docId
             setEditText(Speaker.text)
         }
 
@@ -80,8 +92,16 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s: Editable?) {
                 if (suppressWatcher) return
                 val t = s?.toString() ?: ""
-                prefs.edit().putString("text", t).putInt("idx", 0).apply()
+                if (t.isBlank()) {
+                    docId?.let { Library.remove(this@MainActivity, it) }
+                    setDoc(null)
+                    Speaker.setText(t)
+                    return
+                }
+                val id = docId ?: System.currentTimeMillis()
+                setDoc(id)
                 Speaker.setText(t)
+                Library.saveText(this@MainActivity, id, t, Speaker.parts.size)
             }
         })
 
@@ -147,18 +167,32 @@ class MainActivity : Activity() {
             Speaker.sample("Cześć! Tak brzmi ten głos. Mogę czytać szybciej albo wolniej.")
         }
         findViewById<Button>(R.id.install).setOnClickListener { openVoiceDownloads() }
+        findViewById<Button>(R.id.export).setOnClickListener { startExport() }
+        findViewById<Button>(R.id.library).setOnClickListener { showLibrary() }
 
         findViewById<Button>(R.id.paste).setOnClickListener {
             val cm = getSystemService(ClipboardManager::class.java)
             val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
-            if (t.isNullOrBlank()) toast("Schowek jest pusty") else edit.setText(t)
+            if (t.isNullOrBlank()) toast("Schowek jest pusty") else newDoc(t)
         }
-        findViewById<Button>(R.id.clear).setOnClickListener { edit.setText("") }
+        findViewById<Button>(R.id.clear).setOnClickListener {
+            Speaker.halt()
+            setDoc(null)
+            setEditText("")
+            Speaker.setText("")
+            edit.requestFocus()
+        }
 
         play.setOnClickListener { onPlay() }
+        play.setOnLongClickListener {
+            Speaker.stop()
+            toast("Zatrzymano — następnym razem od początku")
+            true
+        }
         findViewById<ImageButton>(R.id.prev).setOnClickListener { Speaker.prev() }
         findViewById<ImageButton>(R.id.next).setOnClickListener { Speaker.next() }
-        findViewById<ImageButton>(R.id.stop).setOnClickListener { Speaker.stop() }
+        findViewById<Button>(R.id.back30).setOnClickListener { Speaker.skipSeconds(-30) }
+        findViewById<Button>(R.id.fwd30).setOnClickListener { Speaker.skipSeconds(30) }
 
         status.text = "Uruchamiam silnik mowy…"
         Speaker.init(this, prefs.getString("engine", null)) { onTtsReady() }
@@ -209,8 +243,7 @@ class MainActivity : Activity() {
         }
         if (t.isNullOrBlank()) return
         i.action = Intent.ACTION_MAIN
-        edit.setText(t)
-        edit.setSelection(0)
+        newDoc(t)
         if (Speaker.ready) onPlay() else autoPlayWhenReady = true
     }
 
@@ -338,6 +371,131 @@ class MainActivity : Activity() {
 
     private fun hideKeyboard() {
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(edit.windowToken, 0)
+    }
+
+    private fun setDoc(id: Long?) {
+        docId = id
+        Speaker.docId = id
+        prefs.edit().putLong("currentDoc", id ?: -1L).apply()
+    }
+
+    private fun newDoc(t: String) {
+        Speaker.halt()
+        val id = System.currentTimeMillis()
+        setDoc(id)
+        setEditText(t)
+        Speaker.setText(t)
+        Library.saveText(this, id, t, Speaker.parts.size)
+        edit.setSelection(0)
+        refresh()
+    }
+
+    private fun openDoc(id: Long) {
+        if (id == docId) return
+        Speaker.halt()
+        val i = Library.idx(this, id)
+        val t = Library.text(this, id)
+        setDoc(id)
+        setEditText(t)
+        Speaker.setText(t)
+        Speaker.setIndex(i)
+        Library.touch(this, id)
+        lastShownIdx = -1
+        refresh()
+        toast("Otwarto — naciśnij ▶, żeby czytać dalej")
+    }
+
+    private fun showLibrary() {
+        val docs = Library.list(this)
+        if (docs.isEmpty()) {
+            toast("Biblioteka jest pusta — wklej albo udostępnij tekst")
+            return
+        }
+        val df = java.text.SimpleDateFormat("d.MM HH:mm", java.util.Locale("pl"))
+        val labels = docs.map { d ->
+            val i = if (d.id == docId) Speaker.idx else Library.idx(this, d.id)
+            val pct = if (d.parts > 0) i * 100 / d.parts else 0
+            (if (d.id == docId) "▶ " else "") + d.title + "\n" + pct + "% · " + df.format(java.util.Date(d.ts))
+        }.toTypedArray()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Biblioteka (przytrzymaj, żeby usunąć)")
+            .setItems(labels) { _, w -> openDoc(docs[w].id) }
+            .setNegativeButton("Zamknij", null)
+            .create()
+        dlg.show()
+        dlg.listView.setOnItemLongClickListener { _, _, pos, _ ->
+            val d = docs[pos]
+            AlertDialog.Builder(this)
+                .setMessage("Usunąć „${d.title}” z biblioteki?")
+                .setPositiveButton("Usuń") { _, _ ->
+                    Library.remove(this, d.id)
+                    if (d.id == docId) setDoc(null)
+                    dlg.dismiss()
+                    showLibrary()
+                }
+                .setNegativeButton("Anuluj", null)
+                .show()
+            true
+        }
+    }
+
+    private fun migrateOldText() {
+        val old = prefs.getString("text", null) ?: return
+        if (old.isNotBlank()) {
+            val id = System.currentTimeMillis()
+            Library.saveText(this, id, old, Speaker.split(old).size)
+            Library.saveIdx(this, id, prefs.getInt("idx", 0))
+            prefs.edit().putLong("currentDoc", id).apply()
+        }
+        prefs.edit().remove("text").remove("idx").apply()
+    }
+
+    private fun startExport() {
+        if (Speaker.parts.isEmpty()) {
+            toast("Najpierw wklej tekst")
+            return
+        }
+        val name = "Lektor - " + Library.titleOf(Speaker.text).take(40).replace(Regex("[\\\\/:*?\"<>|]"), "") + ".m4a"
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("audio/mp4")
+            .putExtra(Intent.EXTRA_TITLE, name)
+        try {
+            startActivityForResult(i, 7)
+        } catch (e: Exception) {
+            toast("Brak aplikacji do zapisywania plików")
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let { runExport(it) }
+    }
+
+    private fun runExport(uri: Uri) {
+        if (Speaker.state == Speaker.State.PLAYING) Speaker.pause()
+        val chunks = Exporter.chunks(Speaker.parts)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = chunks.size
+        bar.setPadding(60, 30, 60, 0)
+        val ex = Exporter(this)
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Zapisuję plik audio…")
+            .setView(bar)
+            .setCancelable(false)
+            .setNegativeButton("Anuluj") { _, _ -> ex.cancelled = true }
+            .show()
+        val engine = Speaker.enginePkg
+        val voice = Speaker.currentVoiceName()
+        val r = Speaker.rate
+        val p = Speaker.pitch
+        Thread {
+            val err = ex.run(chunks, engine, voice, r, p, uri) { done -> runOnUiThread { bar.progress = done } }
+            runOnUiThread {
+                try { dlg.dismiss() } catch (e: Exception) { }
+                Toast.makeText(this, err ?: "Zapisano plik audio", Toast.LENGTH_LONG).show()
+            }
+        }.start()
     }
 
     private fun askNotificationPermission() {
